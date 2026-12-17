@@ -46,6 +46,11 @@ SCRAPE_RETRIES = 3
 # จำนวนครั้งที่ยิง request เมื่อเจอ 429/5xx/timeout (404 และ 4xx อื่นไม่ retry)
 HTTP_RETRIES = 3
 
+# Google Sheets API: จำนวนครั้งที่ยิงเมื่อเจอ 429/5xx/timeout (รอ 4, 8, 16, 32 วินาที)
+SHEETS_RETRIES = 5
+# วินาที: ยาวกว่า ~180 วิ ที่ Google ใช้ก่อนตอบ 503 เอง แต่กันไม่ให้ค้างไม่มีกำหนด
+SHEETS_TIMEOUT = 200
+
 # ถ้าแถว error เกินสัดส่วนนี้ จะไม่เขียนทับชีต (เก็บข้อมูลเดิมไว้) และจบด้วย exit 1
 MAX_ERROR_RATIO = 0.2
 
@@ -567,14 +572,33 @@ def get_registry_row(source_row, pro_api_status):
 # ==========================================
 # 📊 Google Sheets I/O
 # ==========================================
+class RetryingHTTPClient(gspread.HTTPClient):
+    """ทุกการเรียก Google Sheets (อ่าน/เขียน) retry เมื่อเจอ 429/5xx/timeout — 4xx อื่น raise ทันที"""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.set_timeout(SHEETS_TIMEOUT)
+
+    def request(self, *args, **kwargs):
+        for attempt in range(SHEETS_RETRIES):
+            try:
+                return super().request(*args, **kwargs)
+            except (gspread.exceptions.APIError, requests.ConnectionError, requests.Timeout) as e:
+                code = getattr(e, 'code', None)
+                retryable = code is None or code == 429 or code >= 500
+                if not retryable or attempt == SHEETS_RETRIES - 1:
+                    raise
+                reason = f"HTTP {code}" if code else type(e).__name__
+                report.warn(f"Google Sheets {reason} retry {attempt + 1}/{SHEETS_RETRIES - 1}")
+                backoff(attempt + 1)
+
 def get_gspread_client():
     creds_json = os.environ.get('GCP_CREDENTIALS')
     if creds_json:
-        return gspread.service_account_from_dict(json.loads(creds_json))
+        return gspread.service_account_from_dict(json.loads(creds_json), http_client=RetryingHTTPClient)
 
     if not os.path.exists('credentials.json'):
         raise FileNotFoundError("ไม่พบไฟล์ credentials.json สำหรับรันบนเครื่อง Local")
-    return gspread.service_account(filename='credentials.json')
+    return gspread.service_account(filename='credentials.json', http_client=RetryingHTTPClient)
 
 def read_source(client):
     """คืน list ของ (url, sheet_address) จากชีตต้นทาง"""
